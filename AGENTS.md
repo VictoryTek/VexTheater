@@ -11,7 +11,8 @@ Test:
 - `CARGO_TARGET_DIR=$HOME/.cache/vextheater/target nix develop path:. -c cargo test`
 
 Preflight (final gate): `bash scripts/preflight.sh`
-Fast verify (also run by the Stop hook): `export CARGO_TARGET_DIR=$HOME/.cache/vextheater/target && nix develop path:. -c cargo build && nix develop path:. -c cargo test`
+Fast verify (also run by the Stop hook): `bash scripts/dev.sh bash -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo build && cargo test'`
+Any other cargo command: `bash scripts/dev.sh cargo …` (devShell plus out-of-repo `CARGO_TARGET_DIR`; one call per step costs one Nix store copy, so chain steps with `bash -c`).
 
 ## Repository
 

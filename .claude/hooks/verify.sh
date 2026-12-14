@@ -20,13 +20,13 @@ if ! { command -v nix; } >/dev/null 2>&1; then
 fi
 
 # Group the command so output from every part of a chained command is captured.
-output="$( { export CARGO_TARGET_DIR=$HOME/.cache/vextheater/target && nix develop path:. -c cargo build && nix develop path:. -c cargo test; } 2>&1 )"
+output="$(bash scripts/dev.sh bash -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo build && cargo test' 2>&1)"
 status=$?
 
 if [ "$status" -ne 0 ]; then
   {
     echo "Verification failed (exit $status). Fix the failures, then re-run:"
-    echo "  export CARGO_TARGET_DIR=\$HOME/.cache/vextheater/target && nix develop path:. -c cargo build && nix develop path:. -c cargo test"
+    echo "  bash scripts/dev.sh bash -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo build && cargo test'"
     echo "----"
     echo "$output" | tail -n 60
   } >&2
