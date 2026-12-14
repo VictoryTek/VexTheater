@@ -25,6 +25,8 @@
       "Bash(gh run view:*)",
       "Bash(gh run watch:*)",
       "Bash(bash scripts/preflight.sh:*)",
+      "Bash(bash scripts/dev.sh cargo:*)",
+      "Bash(bash scripts/dev.sh bash -c 'cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo build && cargo test')",
       "Bash(CARGO_TARGET_DIR=$HOME/.cache/vextheater/target nix develop path:. -c cargo build:*)",
       "Bash(CARGO_TARGET_DIR=$HOME/.cache/vextheater/target nix develop path:. -c cargo test:*)",
       "Bash(nix build path:.:*)",
