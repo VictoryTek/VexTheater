@@ -274,6 +274,13 @@ async fn stop_all_with(launched: Option<Running>, env: Rc<Env>) -> Result<(), St
         return Err(StopError::Unknown(launched));
     };
 
+    // Chromium-based apps (Brave) move their main process into a scope of their own,
+    // `app-org.chromium.Chromium-<pid>.scope`, out of the one the launcher made, which is
+    // then left holding only the wrapper script. They are found now, by their ancestry,
+    // while it can still be followed: once the wrapper is stopped they are orphans.
+    let mut scopes = scopes;
+    scopes.extend(escaped_scopes(&scopes, &snapshot_processes()));
+
     let mut flatpaks = load_flatpaks(&env.records);
     if let Some(record) = launched.as_ref().and_then(|l| l.flatpak.clone()) {
         if !flatpaks.iter().any(|saved| saved.same_process(&record)) {
@@ -749,9 +756,9 @@ async fn stop_scopes(scopes: &[String], env: &Env) -> bool {
         // Non-zero also when a scope vanished on its own or was never registered;
         // only a listing shows whether any are actually left.
         Some(Output { success: false, .. }) => {
-            if running_scopes(env)
+            if loaded_scopes(env, scopes)
                 .await
-                .is_some_and(|left| !scopes.iter().any(|scope| left.contains(scope)))
+                .is_some_and(|left| left.is_empty())
             {
                 return true;
             }
@@ -771,8 +778,8 @@ async fn stop_scopes(scopes: &[String], env: &Env) -> bool {
     run(&kill, grace).await;
     loop {
         // A listing that fails says nothing; keep polling until the grace ends.
-        if let Some(left) = running_scopes(env).await {
-            if !scopes.iter().any(|scope| left.contains(scope)) {
+        if let Some(left) = loaded_scopes(env, scopes).await {
+            if left.is_empty() {
                 return true;
             }
         }
@@ -811,6 +818,100 @@ fn parse_scopes(listed: &str) -> Vec<String> {
         .filter(|unit| unit.starts_with("vextheater-app-") && unit.ends_with(".scope"))
         .map(String::from)
         .collect()
+}
+
+/// Which of `names` are loaded scopes; None if they could not be listed. Unlike
+/// [`running_scopes`] this also sees a scope an app made for itself.
+async fn loaded_scopes(env: &Env, names: &[String]) -> Option<Vec<String>> {
+    let list: Vec<&str> = [
+        env.systemctl.as_str(),
+        "--user",
+        "list-units",
+        "--type=scope",
+        "--no-legend",
+        "--plain",
+    ]
+    .into_iter()
+    .chain(names.iter().map(String::as_str))
+    .collect();
+    match run(&list, Instant::now() + env.kill_grace).await {
+        Some(Output {
+            stdout,
+            success: true,
+        }) => Some(
+            stdout
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .filter(|unit| names.iter().any(|name| name == unit))
+                .map(String::from)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// One process, as far as finding the scopes an app escaped to needs.
+#[derive(Debug, PartialEq)]
+struct Proc {
+    pid: u32,
+    ppid: u32,
+    /// The scope the process is in, if it is in one.
+    scope: Option<String>,
+}
+
+/// Every process now running, with its parent and scope.
+fn snapshot_processes() -> Vec<Proc> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            Some(Proc {
+                pid,
+                ppid: proc_stat(pid)?.ppid,
+                scope: std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .ok()
+                    .and_then(|cgroup| scope_of(&cgroup)),
+            })
+        })
+        .collect()
+}
+
+/// The scope named by the last component of a cgroup v2 path (`0::/…/name.scope`).
+fn scope_of(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let unit = path.rsplit('/').next()?;
+    unit.ends_with(".scope").then(|| unit.to_owned())
+}
+
+/// The scopes the descendants of the processes in `scopes` have moved to: an app that
+/// puts its main process in a scope of its own (Chromium does, as `app-*.scope`)
+/// leaves the scope the launcher made holding only the wrapper that started it, so
+/// stopping that scope alone leaves the app running. Only `app-*` scopes are taken,
+/// never a session or other system scope.
+fn escaped_scopes(scopes: &[String], procs: &[Proc]) -> Vec<String> {
+    let mut pending: Vec<u32> = procs
+        .iter()
+        .filter(|p| p.scope.as_ref().is_some_and(|scope| scopes.contains(scope)))
+        .map(|p| p.pid)
+        .collect();
+    let mut seen: std::collections::HashSet<u32> = pending.iter().copied().collect();
+    let mut escaped: Vec<String> = Vec::new();
+    while let Some(parent) = pending.pop() {
+        for child in procs.iter().filter(|p| p.ppid == parent) {
+            if !seen.insert(child.pid) {
+                continue;
+            }
+            pending.push(child.pid);
+            if let Some(scope) = child.scope.as_ref().filter(|scope| {
+                scope.starts_with("app-") && !scopes.contains(scope) && !escaped.contains(scope)
+            }) {
+                escaped.push(scope.clone());
+            }
+        }
+    }
+    escaped
 }
 
 /// A command that exited.
@@ -1049,6 +1150,70 @@ mod tests {
             ["vextheater-app-12-0.scope", "vextheater-app-12-1.scope"]
         );
         assert!(parse_scopes("").is_empty());
+    }
+
+    #[test]
+    fn reads_the_scope_from_a_cgroup_path() {
+        let cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/\
+                      app-org.chromium.Chromium-60037.scope\n";
+        assert_eq!(
+            scope_of(cgroup).as_deref(),
+            Some("app-org.chromium.Chromium-60037.scope")
+        );
+        assert_eq!(
+            scope_of("0::/user.slice/user-1000.slice/user@1000.service/vextheater.service\n"),
+            None
+        );
+        assert_eq!(scope_of(""), None);
+    }
+
+    fn proc(pid: u32, ppid: u32, scope: Option<&str>) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            scope: scope.map(String::from),
+        }
+    }
+
+    // Brave's wrapper stays in the launcher's scope and Brave moves to its own: that
+    // one, and only that one, is found, with the helpers it starts in it.
+    #[test]
+    fn finds_the_scope_an_app_moved_itself_to() {
+        let ours = ["vextheater-app-1-0.scope".to_owned()];
+        let procs = [
+            proc(1, 0, Some("init.scope")),
+            proc(10, 1, Some("session-2.scope")),
+            proc(20, 10, Some("vextheater-app-1-0.scope")),
+            proc(21, 20, Some("app-org.chromium.Chromium-21.scope")),
+            proc(22, 21, Some("app-org.chromium.Chromium-21.scope")),
+            // Not ours: a window of another app, and a session below the launcher.
+            proc(30, 1, Some("app-org.chromium.Chromium-30.scope")),
+            proc(31, 20, Some("session-3.scope")),
+            proc(32, 20, None),
+        ];
+        assert_eq!(
+            escaped_scopes(&ours, &procs),
+            ["app-org.chromium.Chromium-21.scope"]
+        );
+        assert!(escaped_scopes(&[], &procs).is_empty());
+    }
+
+    // Grandchildren count, and a loop in the process table cannot hang the search.
+    #[test]
+    fn follows_descendants_through_helpers() {
+        let ours = ["vextheater-app-1-0.scope".to_owned()];
+        let procs = [
+            proc(20, 10, Some("vextheater-app-1-0.scope")),
+            proc(21, 20, Some("vextheater-app-1-0.scope")),
+            proc(22, 21, Some("app-x-22.scope")),
+            proc(23, 22, Some("app-y-23.scope")),
+            proc(24, 23, Some("app-y-23.scope")),
+            proc(25, 24, Some("app-x-22.scope")),
+        ];
+        assert_eq!(
+            escaped_scopes(&ours, &procs),
+            ["app-x-22.scope", "app-y-23.scope"]
+        );
     }
 
     #[test]
