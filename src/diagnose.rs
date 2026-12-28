@@ -334,6 +334,7 @@ pub fn render(checks: &[Check]) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::block_on;
 
     fn config(text: &str) -> Config {
         Config::parse(text).unwrap()
@@ -406,14 +407,6 @@ mod tests {
              2 failed of 3 checks\n"
         );
         assert!(!all_ok);
-    }
-
-    /// Runs `future` on a main context of its own, so tests can run in parallel.
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| context.block_on(future))
-            .unwrap()
     }
 
     // A helper that works passes; one that fails or is not there does not.
