@@ -15,6 +15,8 @@ mod mode;
 mod model;
 mod order;
 mod sound;
+#[cfg(test)]
+mod test_support;
 mod tiles;
 mod webapp;
 mod widgets;

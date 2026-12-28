@@ -1542,8 +1542,8 @@ mod exec_tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    use crate::test_support::block_on;
     use std::cell::RefCell;
-    use std::future::Future;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1610,14 +1610,6 @@ done"#;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             script
         })
-    }
-
-    /// Runs `future` on a main context of its own, so tests can run in parallel.
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| context.block_on(future))
-            .unwrap()
     }
 
     /// A scratch directory with the stubs in it. Processes started through it are
