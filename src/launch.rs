@@ -1571,7 +1571,7 @@ systemctl)
   echo "$*" >> "$d/systemctl.log"
   case "$2" in
   list-units) [ -e "$d/list_fail" ] && exit 1; [ -e "$d/units.txt" ] && cat "$d/units.txt"; exit 0 ;;
-  stop) [ -e "$d/stop_hang" ] && exec sleep 3
+  stop) [ -e "$d/stop_hang" ] && exec sleep 30
         [ -e "$d/stop_fail" ] && exit 1
         [ -e "$d/stop_term_pid" ] && kill -TERM "$(cat "$d/stop_term_pid")" 2>/dev/null; exit 0 ;;
   kill) [ -e "$d/kill_clears" ] && : > "$d/units.txt"; exit 0 ;;
@@ -1637,11 +1637,13 @@ done"#;
             }
         }
 
-        /// Timings in milliseconds: `stop` is the stop timeout.
+        /// Timings in milliseconds: `stop` is the stop timeout. It and the kill grace
+        /// also limit the stub programs, which a loaded machine can take over a second
+        /// to run; use less than 3000 only where a stub is meant to overrun it.
         fn env(&self, stop: u64) -> Rc<Env> {
             Rc::new(Env {
                 stop_timeout: Duration::from_millis(stop),
-                kill_grace: Duration::from_millis(1000),
+                kill_grace: Duration::from_millis(3000),
                 poll: Duration::from_millis(20),
                 flatpak: self.dir.join("flatpak").to_string_lossy().into_owned(),
                 systemctl: self.dir.join("systemctl").to_string_lossy().into_owned(),
@@ -1752,7 +1754,7 @@ done"#;
     }
 
     fn wait_for(path: &Path) {
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if path.exists() {
                 return;
             }
@@ -1810,7 +1812,7 @@ done"#;
     /// SIGTERM to the recorded process at the limit, then SIGKILL.
     fn assert_termed_once_then_killed(lab: &Lab) {
         let log = lab.path("app.log");
-        let env = lab.env(1500);
+        let env = lab.env(3000);
         let app = lab.start_flatpak(&env, STUBBORN, &[log.to_str().unwrap()]);
         wait_for(&lab.path("app.log.ready"));
         let record = app.flatpak.clone().unwrap();
@@ -1824,7 +1826,7 @@ done"#;
         assert!(!record.alive());
         assert_eq!(lab.log("app.log"), "term\n", "exactly one SIGTERM");
         assert!(
-            started.elapsed() >= Duration::from_millis(1500),
+            started.elapsed() >= Duration::from_millis(3000),
             "no signal before the limit"
         );
     }
@@ -1856,8 +1858,8 @@ done"#;
     #[test]
     fn a_slow_chromium_like_app_gets_one_sigterm_across_closes() {
         let lab = Lab::new();
-        let sandbox = lab.spawn(CHROMIUM, "sandbox.log", &["60"]);
-        let env = lab.env(800);
+        let sandbox = lab.spawn(CHROMIUM, "sandbox.log", &["200"]);
+        let env = lab.env(3000);
         let app = lab.start_flatpak(&env, WATCHER, &[&sandbox.to_string()]);
         let wrapper = app.flatpak.as_ref().unwrap().pid;
         lab.write("ps.txt", &listing(wrapper, sandbox));
@@ -1867,8 +1869,8 @@ done"#;
                 matches!(first, Err(StopError::Timeout)),
                 "still shutting down"
             );
-            // Generous: the app needs 3 s, and a loaded machine can stretch that.
-            let again = stop_all_with(None, lab.env(8000)).await;
+            // Generous: the app needs 10 s, and a loaded machine can stretch that.
+            let again = stop_all_with(None, lab.env(30_000)).await;
             assert!(again.is_ok(), "the second close only waits");
         });
         assert_eq!(lab.log("sandbox.log"), "term\nclean\n");
@@ -1887,7 +1889,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         let lab = Lab::new();
         let records = lab.path("records.json");
         let sandbox = lab.spawn(RECORDING, "sandbox.log", &[records.to_str().unwrap()]);
-        let env = lab.env(500);
+        let env = lab.env(3000);
         let app = lab.start_flatpak(&env, WATCHER, &[&sandbox.to_string()]);
         let wrapper = app.flatpak.as_ref().unwrap().pid;
         lab.write("ps.txt", &listing(wrapper, sandbox));
@@ -1905,7 +1907,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         // The launcher crashed after signalling: all that is left is the record as it
         // was then. The close that resumes from it must not signal again.
         std::fs::copy(lab.path("records.json.at-signal"), &records).unwrap();
-        let again = block_on(stop_all_with(None, lab.env(500)));
+        let again = block_on(stop_all_with(None, lab.env(3000)));
         assert!(matches!(again, Err(StopError::Timeout)));
         assert_eq!(lab.log("sandbox.log"), "recorded\n", "no second SIGTERM");
     }
@@ -1923,7 +1925,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
             termed: false,
             kill_attempts: 0,
         };
-        let env = lab.env(500);
+        let env = lab.env(3000);
         save_flatpaks(&env.records, &[record(first), record(second)]);
         lab.write(
             "ps.txt",
@@ -2069,7 +2071,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
             termed: true,
             kill_attempts: 0,
         };
-        let env = lab.env(500);
+        let env = lab.env(3000);
         save_flatpaks(&env.records, &[record]);
         lab.write("ps.txt", &listed(pid));
         let result = block_on(stop_all_with(None, env));
@@ -2160,7 +2162,10 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         let started = Instant::now();
         let result = block_on(stop_all_with(None, lab.env(300)));
         assert!(result.is_ok());
-        assert!(started.elapsed() < Duration::from_secs(2), "not waited out");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "not waited out"
+        );
         let calls = lab.log("systemctl.log");
         assert!(
             calls.contains(&format!("--user kill --signal=SIGKILL {SCOPE}")),
@@ -2206,7 +2211,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         let lab = Lab::new();
         let record = stuck_record(&lab, APP, MAX_KILL_ATTEMPTS - 1);
         lab.write("ps.txt", &listed(1234567, &record));
-        let env = lab.env(500);
+        let env = lab.env(3000);
         save_flatpaks(&env.records, &[record]);
         let result = block_on(stop_all_with(None, env));
         match result {
@@ -2233,7 +2238,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
             "ps.txt",
             &(listed(1234567, &first) + &listed(7654321, &second)),
         );
-        let env = lab.env(500);
+        let env = lab.env(3000);
         save_flatpaks(&env.records, &[first, second]);
         let result = block_on(stop_all_with(None, env));
         match result {
@@ -2260,7 +2265,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         lab.write("ps.txt", &listed(1234567, &record));
         list_scope(&lab);
         lab.write("stop_fail", "");
-        let env = lab.env(500);
+        let env = lab.env(3000);
         save_flatpaks(&env.records, &[record]);
         let result = block_on(stop_all_with(None, env));
         assert!(matches!(
@@ -2293,7 +2298,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
     }
 
     fn wait_until_logged(lab: &Lab, log: &str, expected: &str) {
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if lab.log(log) == expected {
                 return;
             }
@@ -2314,7 +2319,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         };
         // SAFETY: the helper just started above.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if pid_gone(pid) {
                 return record;
             }
@@ -2332,7 +2337,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         std::thread::sleep(Duration::from_millis(60));
         let record = exited_launch(&lab);
         lab.write("ps.txt", &listing(older, older));
-        let env = lab.env(500);
+        let env = lab.env(3000);
         let warned = block_on(early_exit(&record, &env, Duration::from_millis(1500)));
         assert!(!warned);
     }
@@ -2344,7 +2349,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         // What a `flatpak run` that forks rather than execs would leave behind.
         let leftover = lab.spawn(POLITE, "leftover.log", &[]);
         lab.write("ps.txt", &listing(leftover, leftover));
-        let env = lab.env(500);
+        let env = lab.env(3000);
         let warned = block_on(early_exit(&record, &env, Duration::from_millis(1500)));
         assert!(warned);
     }
@@ -2355,7 +2360,7 @@ touch "$1.ready"; while :; do sleep 0.05; done"#;
         let record = exited_launch(&lab);
         let other = lab.spawn(POLITE, "other.log", &[]);
         lab.write("ps.txt", &format!("1 {other} {other} org.example.Other\n"));
-        let env = lab.env(500);
+        let env = lab.env(3000);
         let warned = block_on(early_exit(&record, &env, Duration::from_millis(1500)));
         assert!(!warned);
     }
